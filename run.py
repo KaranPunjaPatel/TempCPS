@@ -3,8 +3,28 @@ import argparse
 import subprocess
 import os
 from os.path import join
-
 import numpy as np
+
+import atexit
+import signal
+
+def cleanup_zombies():
+    print("\n[Cleanup] Forcibly killing ROS and Gazebo processes...")
+    # Suppress output so it doesn't clutter your terminal
+    subprocess.run(['pkill', '-9', '-f', 'ros'], capture_output=True)
+    subprocess.run(['pkill', '-9', '-f', 'gzserver'], capture_output=True)
+    subprocess.run(['pkill', '-9', '-f', 'gzclient'], capture_output=True)
+    print("[Cleanup] Environment is clean!\n")
+    
+atexit.register(cleanup_zombies)
+
+def signal_handler(sig, frame):
+    import sys
+    cleanup_zombies()
+    sys.exit(0)
+    
+signal.signal(signal.SIGINT, signal_handler)
+
 import rospy
 import rospkg
 
@@ -12,6 +32,7 @@ from gazebo_simulation import GazeboSimulation
 
 INIT_POSITION = [-2, 3, 1.57]  # in world frame
 GOAL_POSITION = [0, 10]  # relative to the initial position
+TIMEOUT = 100
 
 def compute_distance(p1, p2):
     return ((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2) ** 0.5
@@ -30,7 +51,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description = 'test BARN navigation challenge')
     parser.add_argument('--world_idx', type=int, default=0)
     parser.add_argument('--gui', action="store_true")
-    parser.add_argument('--out', type=str, default="out.txt")
+    # parser.add_argument('--out', type=str, default="out.txt")
+    parser.add_argument('--out', type=str, default="benchmark_results.csv")
+    parser.add_argument('--heuristic', type=str, default='new', choices=['orig', 'new'])
     args = parser.parse_args()
     
     ##########################################################################################
@@ -71,6 +94,9 @@ if __name__ == "__main__":
     rospy.init_node('gym', anonymous=True) #, log_level=rospy.FATAL)
     rospy.set_param('/use_sim_time', True)
     
+    rospy.set_param('/vfh_heuristic', args.heuristic)
+    rospy.set_param('/world_idx', args.world_idx)
+    
     # GazeboSimulation provides useful interface to communicate with gazebo  
     gazebo_sim = GazeboSimulation(init_position=INIT_POSITION)
     
@@ -97,26 +123,32 @@ if __name__ == "__main__":
     ## (Customize this block to add your own navigation stack)
     ##########################################################################################
     
-    launch_file = join(base_path, '..', 'jackal_helper/launch/move_base_DWA.launch')
+    # nav_stack_process = subprocess.Popen([
+    #     'roslaunch',
+    #     'navigation_pkg',
+    #     'VFH_launch.launch'
+    # ])
+    
     nav_stack_process = subprocess.Popen([
         'roslaunch',
-        launch_file,
+        'navigation_pkg',
+        'VFH_launch.launch'
     ])
     
     # Make sure your navigation stack recives the correct goal position defined in GOAL_POSITION
-    import actionlib
-    from geometry_msgs.msg import Quaternion
-    from move_base_msgs.msg import MoveBaseGoal, MoveBaseAction
-    nav_as = actionlib.SimpleActionClient('/move_base', MoveBaseAction)
-    mb_goal = MoveBaseGoal()
-    mb_goal.target_pose.header.frame_id = 'odom'
-    mb_goal.target_pose.pose.position.x = GOAL_POSITION[0]
-    mb_goal.target_pose.pose.position.y = GOAL_POSITION[1]
-    mb_goal.target_pose.pose.position.z = 0
-    mb_goal.target_pose.pose.orientation = Quaternion(0, 0, 0, 1)
+    # import actionlib
+    # from geometry_msgs.msg import Quaternion
+    # from move_base_msgs.msg import MoveBaseGoal, MoveBaseAction
+    # nav_as = actionlib.SimpleActionClient('/move_base', MoveBaseAction)
+    # mb_goal = MoveBaseGoal()
+    # mb_goal.target_pose.header.frame_id = 'odom'
+    # mb_goal.target_pose.pose.position.x = GOAL_POSITION[0]
+    # mb_goal.target_pose.pose.position.y = GOAL_POSITION[1]
+    # mb_goal.target_pose.pose.position.z = 0
+    # mb_goal.target_pose.pose.orientation = Quaternion(0, 0, 0, 1)
 
-    nav_as.wait_for_server()
-    nav_as.send_goal(mb_goal)
+    # nav_as.wait_for_server()
+    # nav_as.send_goal(mb_goal)
 
 
 
@@ -142,7 +174,7 @@ if __name__ == "__main__":
     start_time_cpu = time.time()
     collided = False
     
-    while compute_distance(goal_coor, curr_coor) > 1 and not collided and curr_time - start_time < 100:
+    while compute_distance(goal_coor, curr_coor) > 1 and not collided and curr_time - start_time < TIMEOUT:
         curr_time = rospy.get_time()
         pos = gazebo_sim.get_model_state().pose.position
         curr_coor = (pos.x, pos.y)
@@ -162,7 +194,7 @@ if __name__ == "__main__":
     success = False
     if collided:
         status = "collided"
-    elif curr_time - start_time >= 100:
+    elif curr_time - start_time >= TIMEOUT:
         status = "timeout"
     else:
         status = "succeeded"
@@ -188,8 +220,8 @@ if __name__ == "__main__":
     print("Navigation metric: %.4f" %(nav_metric))
     
     with open(args.out, "a") as f:
-        f.write("%d %d %d %d %.4f %.4f\n" %(args.world_idx, success, collided, (curr_time - start_time)>=100, curr_time - start_time, nav_metric))
-    
+        # f.write("%d %d %d %d %.4f %.4f\n" %(args.world_idx, success, collided, (curr_time - start_time)>=TIMEOUT, curr_time - start_time, nav_metric))
+        f.write(f"{args.world_idx},{args.heuristic},{success},{collided},{(curr_time - start_time)>=TIMEOUT},{curr_time - start_time:.4f},{nav_metric:.4f}\n")
     gazebo_process.terminate()
     gazebo_process.wait()
     nav_stack_process.terminate()
